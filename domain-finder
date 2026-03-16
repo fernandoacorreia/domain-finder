@@ -1,0 +1,147 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#   "requests<3",
+# ]
+# ///
+
+import argparse
+import os
+import sys
+from time import sleep
+
+import requests
+
+BATCH_SIZE = 499
+API_URL = "https://api.godaddy.com/v1/domains/available?checkType=FAST"
+
+
+class RateLimited(Exception):
+    pass
+
+
+def read_lines(path):
+    if path is None:
+        return []
+    try:
+        with open(path) as f:
+            return [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def append_results(path, domains):
+    if not domains:
+        return
+    with open(path, "a") as f:
+        for d in domains:
+            f.write(d + "\n")
+
+
+def check_batch(session, batch, key, secret):
+    resp = session.post(
+        API_URL,
+        headers={
+            "Authorization": f"sso-key {key}:{secret}",
+            "Content-Type": "application/json",
+        },
+        json=batch,
+    )
+
+    if resp.status_code == 429:
+        raise RateLimited()
+    if resp.status_code in (401, 403):
+        print(f"Error: authentication failed ({resp.status_code}). Check GODADDY_API_KEY and GODADDY_API_SECRET.", file=sys.stderr)
+        sys.exit(1)
+    resp.raise_for_status()
+
+    free = []
+    taken = []
+    for item in resp.json()["domains"]:
+        avail = item.get("available")
+        if avail is True:
+            free.append(item["domain"])
+        elif avail is False:
+            taken.append(item["domain"])
+        # skip items with missing/error available field — will be retried next run
+
+    return free, taken
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Bulk domain availability checker via GoDaddy API")
+    parser.add_argument("--prefixes", help="File of prefix words")
+    parser.add_argument("--suffixes", help="File of suffix words")
+    parser.add_argument("--both", help="File of words usable as prefix or suffix")
+    parser.add_argument("--terms", required=True, help="File of core/main words")
+    parser.add_argument("--domains", required=True, help="File of TLDs (.com, .io, etc.)")
+    parser.add_argument("--free", required=True, help="Output file for available domains (append)")
+    parser.add_argument("--taken", required=True, help="Output file for taken domains (append)")
+    args = parser.parse_args()
+
+    key = os.environ.get("GODADDY_API_KEY")
+    secret = os.environ.get("GODADDY_API_SECRET")
+    if not key or not secret:
+        print("Error: GODADDY_API_KEY and GODADDY_API_SECRET environment variables are required.", file=sys.stderr)
+        sys.exit(1)
+
+    terms = read_lines(args.terms)
+    prefixes = read_lines(args.prefixes)
+    suffixes = read_lines(args.suffixes)
+    both = read_lines(args.both)
+    tlds = read_lines(args.domains)
+
+    # Normalize TLDs: prepend . if missing
+    tlds = [t if t.startswith(".") else f".{t}" for t in tlds]
+
+    # Generate combinations
+    combos = set()
+    for term in terms:
+        for tld in tlds:
+            combos.add(f"{term}{tld}")
+            for p in prefixes + both:
+                combos.add(f"{p}{term}{tld}")
+            for s in suffixes + both:
+                combos.add(f"{term}{s}{tld}")
+
+    # Deduplicate against prior results
+    already_checked = set(read_lines(args.free)) | set(read_lines(args.taken))
+    remaining = sorted(combos - already_checked)
+
+    if not remaining:
+        print("Nothing to check — all combinations already processed.")
+        return
+
+    print(f"Checking {len(remaining)} domains ({len(already_checked)} already processed)...")
+
+    session = requests.Session()
+    total_free = 0
+    total_taken = 0
+    backoff = 1.0
+
+    while remaining:
+        batch = remaining[:BATCH_SIZE]
+        remaining = remaining[BATCH_SIZE:]
+
+        try:
+            free, taken = check_batch(session, batch, key, secret)
+        except RateLimited:
+            remaining = batch + remaining
+            print(f"Rate limited — backing off {backoff:.0f}s...")
+            sleep(backoff)
+            backoff = min(backoff * 2, 300)
+            continue
+
+        backoff = 1.0
+        append_results(args.free, free)
+        append_results(args.taken, taken)
+        total_free += len(free)
+        total_taken += len(taken)
+        print(f"Free: {total_free} | Taken: {total_taken} | Remaining: {len(remaining)}")
+
+    print("Done.")
+
+
+if __name__ == "__main__":
+    main()

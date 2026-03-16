@@ -1,0 +1,7 @@
+.app
+.cloud
+.com
+.io
+.ly
+.online
+.tech
